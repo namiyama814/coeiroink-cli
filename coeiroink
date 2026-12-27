@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+import argparse, io, json, os, subprocess, sys, time, wave
+from pathlib import Path
+from urllib import request, error
+
+p = argparse.ArgumentParser(description="COEIROINKで文章または標準入力をWAVに変換")
+p.add_argument("text", nargs="?")
+p.add_argument("--list", action="store_true", help="話者とスタイルIDを表示")
+p.add_argument("-s", "--style", type=int, help="スタイルID（既定は一覧の先頭）")
+p.add_argument("--speed", type=float, default=1.0)
+p.add_argument("-o", "--output", type=Path, default=Path("output.wav"))
+p.add_argument("--play", action="store_true", help="生成後に再生")
+a = p.parse_args()
+api = request.build_opener(request.ProxyHandler({}))
+
+def call(route, data=None, timeout=180):
+    body = json.dumps(data).encode() if data else None
+    req = request.Request("http://127.0.0.1:50032/v1/"+route, body,
+                          {"Content-Type":"application/json"})
+    with api.open(req, timeout=timeout) as r:
+        return r.read()
+
+def speakers():
+    for i in range(91):
+        try:
+            return json.loads(call("speakers", timeout=5))
+        except error.HTTPError:
+            raise
+        except (error.URLError, TimeoutError):
+            if i == 0:
+                print("COEIROINKの起動を待っています…", file=sys.stderr)
+                env = os.environ.copy()
+                env.pop("ELECTRON_RUN_AS_NODE", None)
+                subprocess.Popen(["/Applications/COEIROINKv2.app/Contents/MacOS/COEIROINKv2"],
+                    env=env, start_new_session=True, stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(1)
+    p.error("COEIROINKに接続できません。アプリの画面を確認してください")
+
+def main():
+    if not a.list:
+        text = (a.text or ("" if sys.stdin.isatty() else sys.stdin.read())).strip()
+        if not text or not 0 < a.speed < float("inf"):
+            p.error("文章と正の速度を指定してください")
+        if a.output.exists():
+            p.error(f"{a.output} は既にあります。-o で別名を指定してください")
+    styles = {t["styleId"]:(s,t["styleName"]) for s in speakers() for t in s["styles"]}
+    if not styles:
+        p.error("話者がありません")
+    if a.list:
+        for k,(s,name) in styles.items():
+            print(k,s["speakerName"],name)
+        return
+    k = next(iter(styles)) if a.style is None else a.style
+    if k not in styles:
+        p.error("--list でスタイルIDを確認してください")
+    s,name = styles[k]
+    data = call("synthesis", dict(speakerUuid=s["speakerUuid"],styleId=k,text=text,
+        speedScale=a.speed,volumeScale=1,pitchScale=0,intonationScale=1,
+        prePhonemeLength=0.1,postPhonemeLength=0.2,outputSamplingRate=44100,prosodyDetail=None))
+    with wave.open(io.BytesIO(data)) as w:
+        if not w.getnframes():
+            p.error("音声が空です")
+        duration = w.getnframes()/w.getframerate()
+    with a.output.open("xb") as f:
+        f.write(data)
+    print(s["speakerName"],name,f"{duration:.2f}秒",a.output.resolve())
+    if a.play:
+        subprocess.run(["afplay",str(a.output.resolve())],check=True)
+
+try:
+    main()
+except error.HTTPError as e:
+    sys.exit(f"HTTP {e.code}: {e.read().decode(errors='replace')[:500]}")
+except (OSError, ValueError, wave.Error, subprocess.CalledProcessError) as e:
+    sys.exit(str(e))
