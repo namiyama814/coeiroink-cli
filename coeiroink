@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import math
 import argparse, io, json, os, subprocess, sys, time, wave
 from pathlib import Path
 from urllib import request, error
@@ -7,7 +8,28 @@ p = argparse.ArgumentParser(description="COEIROINKで文章または標準入力
 p.add_argument("text", nargs="?")
 p.add_argument("--list", action="store_true", help="話者とスタイルIDを表示")
 p.add_argument("-s", "--style", type=int, help="スタイルID（既定は一覧の先頭）")
-p.add_argument("--speed", type=float, default=1.0)
+def nonnegative(value):
+    n = float(value)
+    if not math.isfinite(n) or n < 0:
+        raise argparse.ArgumentTypeError("0以上の有限の数値を指定してください")
+    return n
+
+p.add_argument("--speed", type=float, default=1.0, help="話速倍率（既定 1）")
+p.add_argument("--volume", type=nonnegative, default=1, help="音量倍率（既定 1）")
+p.add_argument("--pitch", type=float, default=0, help="音高の調整量（既定 0、正で高く、負で低く）")
+p.add_argument("--intonation", type=nonnegative, default=1, help="抑揚倍率（既定 1）")
+p.add_argument("--sample-rate", type=int, default=44100, help="出力周波数（Hz、既定 44100）")
+p.add_argument("--algorithm", choices=["world","td-psola","resampling"], help="音高・抑揚の加工方式")
+p.add_argument("--max-amplitude", type=nonnegative, help="ピーク上限（0〜1）")
+p.add_argument("--clipping", choices=["global","limiter"], help="音割れ防止方式")
+timing = p.add_argument_group("無音とトリミング（単位は秒）")
+timing.add_argument("--pre", "--pre-silence", type=nonnegative, default=0.1, help="冒頭に追加する無音（既定 0.1）")
+timing.add_argument("--post", "--post-silence", type=nonnegative, default=0.2, help="末尾に追加する無音（既定 0.2）")
+timing.add_argument("--pause", type=nonnegative, help="検出した文中の間を置換（省略時は元の間）")
+timing.add_argument("--start-trim-buffer", type=nonnegative, help="冒頭のトリム時に残す余白")
+timing.add_argument("--end-trim-buffer", type=nonnegative, help="末尾のトリム時に残す余白")
+timing.add_argument("--pause-start-trim-buffer", type=nonnegative, help="間の開始側に残す余白（--pause 用）")
+timing.add_argument("--pause-end-trim-buffer", type=nonnegative, help="間の終了側に残す余白（--pause 用）")
 p.add_argument("-o", "--output", type=Path, default=Path("output.wav"))
 p.add_argument("--play", action="store_true", help="生成後に再生")
 a = p.parse_args()
@@ -42,6 +64,14 @@ def main():
         text = (a.text or ("" if sys.stdin.isatty() else sys.stdin.read())).strip()
         if not text or not 0 < a.speed < float("inf"):
             p.error("文章と正の速度を指定してください")
+        if not math.isfinite(a.pitch) or (a.algorithm != "world" and a.pitch <= -1):
+            p.error("--pitch は有限の数値で、world 明示時以外は -1 より大きくしてください")
+        if a.sample_rate <= 0:
+            p.error("--sample-rate は正の整数です")
+        if a.max_amplitude is not None and a.max_amplitude > 1:
+            p.error("--max-amplitude は 0〜1 です")
+        if a.pause is None and (a.pause_start_trim_buffer is not None or a.pause_end_trim_buffer is not None):
+            p.error("文中の余白には --pause も指定してください")
         if a.output.exists():
             p.error(f"{a.output} は既にあります。-o で別名を指定してください")
     styles = {t["styleId"]:(s,t["styleName"]) for s in speakers() for t in s["styles"]}
@@ -55,9 +85,18 @@ def main():
     if k not in styles:
         p.error("--list でスタイルIDを確認してください")
     s,name = styles[k]
-    data = call("synthesis", dict(speakerUuid=s["speakerUuid"],styleId=k,text=text,
-        speedScale=a.speed,volumeScale=1,pitchScale=0,intonationScale=1,
-        prePhonemeLength=0.1,postPhonemeLength=0.2,outputSamplingRate=44100,prosodyDetail=None))
+    params = dict(
+        speakerUuid=s["speakerUuid"], styleId=k, text=text,
+        speedScale=a.speed, volumeScale=a.volume, pitchScale=a.pitch,
+        intonationScale=a.intonation, outputSamplingRate=a.sample_rate,
+        prePhonemeLength=a.pre, postPhonemeLength=a.post, pauseLength=a.pause,
+        startTrimBuffer=a.start_trim_buffer, endTrimBuffer=a.end_trim_buffer,
+        pauseStartTrimBuffer=a.pause_start_trim_buffer,
+        pauseEndTrimBuffer=a.pause_end_trim_buffer,
+        processingAlgorithm=a.algorithm, maxAmplitude=a.max_amplitude,
+        clippingPreventionMethod=a.clipping,
+    )
+    data = call("synthesis", {key: value for key, value in params.items() if value is not None})
     with wave.open(io.BytesIO(data)) as w:
         if not w.getnframes():
             p.error("音声が空です")
