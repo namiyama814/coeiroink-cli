@@ -30,8 +30,17 @@ timing.add_argument("--start-trim-buffer", type=nonnegative, help="冒頭のト�
 timing.add_argument("--end-trim-buffer", type=nonnegative, help="末尾のトリム時に残す余白")
 timing.add_argument("--pause-start-trim-buffer", type=nonnegative, help="間の開始側に残す余白（--pause 用）")
 timing.add_argument("--pause-end-trim-buffer", type=nonnegative, help="間の終了側に残す余白（--pause 用）")
-p.add_argument("-o", "--output", type=Path, default=Path("output.wav"))
+p.add_argument("-o", "--output", type=Path, help="出力先（既定 output.wav）")
 p.add_argument("--play", action="store_true", help="生成後に再生")
+g = p.add_argument_group("イントネーション（モーラ番号は1始まり、句読点を除く）")
+g.add_argument("--show-moras",action="store_true",help="句とモーラの時刻を表示。-o なしなら解析のみ")
+g.add_argument("--mora",action="append",default=[],help="番号:半音 または 開始-終了:半音（複数可）")
+g.add_argument("--ending",type=float,help="語尾の変化量（半音、負で下降）")
+g.add_argument("--ending-ms",type=int,default=200,help="語尾を変化させる長さ（既定200ms）")
+g.add_argument("--emphasize",action="append",default=[],help="単語[:半音] 読みが一意の箇所を強調（既定+2、複数可）")
+g.add_argument("--breaks",help="句末のモーラ番号をカンマ区切りで再指定。none で結合。休止は保持")
+g.add_argument("--save-pitch",type=Path,help="元音声と編集後の f0（1msごとのHz）をJSONに保存")
+g.add_argument("--load-pitch",type=Path,help="編集したJSONから再出力（本文不要）")
 a = p.parse_args()
 api = request.build_opener(request.ProxyHandler({}))
 
@@ -59,10 +68,124 @@ def speakers():
             time.sleep(1)
     p.error("COEIROINKに接続できません。アプリの画面を確認してください")
 
+def prosody(text):
+    return json.loads(call("estimate_prosody", {"text":text}))["detail"]
+
+def sounds(detail):
+    return [m["hira"] for group in detail for m in group if m["phoneme"] != "_"]
+
+def phrases(text):
+    detail = prosody(text)
+    if not a.breaks:
+        return detail
+    # Replace all optional boundaries. Pauses always form separate groups.
+    cuts = set() if a.breaks == "none" else set(map(int,a.breaks.split(",")))
+    if any(i < 1 or i >= len(sounds(detail)) for i in cuts):
+        p.error("区切りは先頭から数えたモーラ番号で、末尾より前を指定してください")
+    groups, current, n = [], [], 0
+    for group in detail:
+        for m in group:
+            if m["phoneme"] == "_":
+                if current:
+                    groups.append(current)
+                groups.append([m])
+                current = []
+                continue
+            n += 1
+            current.append(m)
+            if n in cuts:
+                groups.append(current)
+                current = []
+    if current:
+        groups.append(current)
+    return groups
+
+def shift(value):
+    n = float(value)
+    if not -24 <= n <= 24:
+        p.error("音高差は -24〜24 半音で指定してください")
+    return n
+
+def edit(params):
+    algo = a.algorithm or "world"
+    if a.load_pitch:
+        project = json.loads(a.load_pitch.read_text(encoding="utf-8"))
+        if not isinstance(project,dict) or project.get("format") != "coeiroink-cli-1":
+            p.error("このCLIで保存したピッチJSONを指定してください")
+        algo = project["algorithm"]
+        for key in ("startTrimBuffer","endTrimBuffer","processingAlgorithm"):
+            if key in params and params[key] != project["settings"].get(key):
+                p.error("ピッチ読込時は加工方式・前後のトリム設定を変更できません")
+        params.update(project["settings"])
+    else:
+        detail = phrases(params["text"])
+        src = {key:params[key] for key in ("speakerUuid","styleId","speedScale","text")}
+        src["prosodyDetail"] = detail
+        result = json.loads(call("predict_with_duration",src))
+        raw = {key:result[key] for key in ("wavBase64","moraDurations")}
+        params["processingAlgorithm"] = algo
+        settings = {k:params[k] for k in ("processingAlgorithm","startTrimBuffer","endTrimBuffer") if k in params}
+        estimate = json.loads(call("estimate_f0",{**raw,**settings}))
+        moras = [[m["hira"],m["wavRange"]["start"],m["wavRange"]["end"]]
+                 for m in estimate["moraDurations"] if m["hira"]]
+        project = dict(format="coeiroink-cli-1",algorithm=algo,settings=settings,
+                       raw=raw,detail=detail,moras=moras,trimStartFrame=estimate["trimStartFrame"],
+                       frames=len(estimate["f0"]),f0=estimate["f0"])
+    f0, moras = project["f0"], project["moras"]
+    if not isinstance(f0,list) or not f0 or len(f0)!=project["frames"] or any(
+            type(v) not in (float,int) or not 0 <= v <= 5000 for v in f0):
+        p.error("f0 は元と同じ長さの数値配列（0〜5000 Hz）にしてください")
+    if a.show_moras:
+        print("アクセント句:", " / ".join("".join(m["hira"] for m in g) for g in project["detail"]))
+        for i,(kana,left,right) in enumerate(moras,1):
+            print(f"{i:3} {kana}  {left}–{right} ms")
+    def bend(left,right,amount,ramp=False):
+        left,right = max(0,left),min(len(f0),right)
+        if not any(f0[left:right]):
+            p.error(f"{left}〜{right} ms に音高を変更できる有声部分がありません")
+        for i in range(left,right):
+            factor = (i-left+1)/(right-left) if ramp else 1
+            f0[i] *= 2 ** (amount*factor/12)
+    for spec in a.mora:
+        index,sep,value = spec.partition(":")
+        if not sep:
+            p.error("--mora は 3:+2 の形式です")
+        ids = list(map(int,index.split("-")))
+        if len(ids)>2 or not 1 <= ids[0] <= ids[-1] <= len(moras):
+            p.error("モーラ番号を --show-moras で確認してください")
+        bend(moras[ids[0]-1][1],moras[ids[-1]-1][2],shift(value))
+    for spec in a.emphasize:
+        word,sep,value = spec.partition(":")
+        reading = sounds(prosody(word)) if word else []
+        kana = [m[0] for m in moras]
+        hits = [i for i in range(len(kana)) if reading and kana[i:i+len(reading)]==reading]
+        if len(hits)!=1:
+            p.error(f"「{word}」の読みが{len(hits)}件です。--mora 開始-終了:+2 で指定してください")
+        i = hits[0]
+        bend(moras[i][1],moras[i+len(reading)-1][2],shift(value) if sep else 2)
+    if a.ending:
+        end = next((i+1 for i in reversed(range(len(f0))) if f0[i]),0)
+        if not end or a.ending_ms <= 0:
+            p.error("語尾の変更には有声音と正のミリ秒数が必要です")
+        bend(max(0,end-a.ending_ms),end,a.ending,True)
+    if a.save_pitch:
+        with a.save_pitch.open("x",encoding="utf-8") as out:
+            json.dump(project,out,ensure_ascii=False,indent=2,allow_nan=False)
+    if a.show_moras and not a.play and a.output is None:
+        return
+    processing = {k:v for k,v in params.items() if k not in ("speakerUuid","styleId","speedScale","text")}
+    return call("process",{**processing,**project["raw"],"adjustedF0":f0,
+                           "adjustedF0StartFrame":project["trimStartFrame"]})
+
+
 def main():
     if not a.list:
-        text = (a.text or ("" if sys.stdin.isatty() else sys.stdin.read())).strip()
-        if not text or not 0 < a.speed < float("inf"):
+        if a.load_pitch and (a.text is not None or a.breaks or a.style is not None or a.speed != 1):
+            p.error("読込時は保存した本文・句・話者・速度を使います")
+        if a.ending is not None:
+            shift(a.ending)
+        text = "" if a.load_pitch else (a.text or ("" if sys.stdin.isatty() else sys.stdin.read())).strip()
+        if (not text and not a.load_pitch) or not 0 < a.speed < float("inf"):
             p.error("文章と正の速度を指定してください")
         if not math.isfinite(a.pitch) or (a.algorithm != "world" and a.pitch <= -1):
             p.error("--pitch は有限の数値で、world 明示時以外は -1 より大きくしてください")
@@ -72,7 +195,11 @@ def main():
             p.error("--max-amplitude は 0〜1 です")
         if a.pause is None and (a.pause_start_trim_buffer is not None or a.pause_end_trim_buffer is not None):
             p.error("文中の余白には --pause も指定してください")
-        if a.output.exists():
+        if not a.show_moras or a.play:
+            a.output = a.output or Path("output.wav")
+        if a.save_pitch and (a.save_pitch.exists() or (a.output and a.save_pitch.resolve()==a.output.resolve())):
+            p.error("ピッチの保存先には新しい別名を指定してください")
+        if a.output and a.output.exists():
             p.error(f"{a.output} は既にあります。-o で別名を指定してください")
     styles = {t["styleId"]:(s,t["styleName"]) for s in speakers() for t in s["styles"]}
     if not styles:
@@ -96,14 +223,20 @@ def main():
         processingAlgorithm=a.algorithm, maxAmplitude=a.max_amplitude,
         clippingPreventionMethod=a.clipping,
     )
-    data = call("synthesis", {key: value for key, value in params.items() if value is not None})
+    params = {key: value for key, value in params.items() if value is not None}
+    if a.show_moras or a.mora or a.ending or a.emphasize or a.breaks or a.save_pitch or a.load_pitch:
+        data = edit(params)
+        if data is None:
+            return
+    else:
+        data = call("synthesis",params)
     with wave.open(io.BytesIO(data)) as w:
         if not w.getnframes():
             p.error("音声が空です")
         duration = w.getnframes()/w.getframerate()
     with a.output.open("xb") as f:
         f.write(data)
-    print(s["speakerName"],name,f"{duration:.2f}秒",a.output.resolve())
+    print("保存音声" if a.load_pitch else s["speakerName"]+" "+name,f"{duration:.2f}秒",a.output.resolve())
     if a.play:
         subprocess.run(["afplay",str(a.output.resolve())],check=True)
 
@@ -111,5 +244,5 @@ try:
     main()
 except error.HTTPError as e:
     sys.exit(f"HTTP {e.code}: {e.read().decode(errors='replace')[:500]}")
-except (OSError, ValueError, wave.Error, subprocess.CalledProcessError) as e:
+except (KeyError, TypeError, IndexError, OSError, ValueError, wave.Error, subprocess.CalledProcessError) as e:
     sys.exit(str(e))
